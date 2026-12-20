@@ -4,4 +4,4 @@ Earlier research prototype for modeling energy and compute flexibility. It combi
 
 Start with the [local quickstart](docs/QUICKSTART.md), [design](DESIGN.md), or [API reference](docs/API.md). Use synthetic fixtures for the demo; check applicable source terms before using external data.
 
-[Previous README and experiment notes](../../commits/main/README.md)
+[Previous README and experiment notes](https://github.com/LunaTIKTOK/JouleX/commits/main/README.md)
