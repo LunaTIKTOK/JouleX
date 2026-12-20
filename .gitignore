@@ -10,3 +10,6 @@ __pycache__/
 # data/hcs_log.jsonl
 # Editor / OS
 .DS_Store
+
+# Editor and dated backup files
+*.bak_*
