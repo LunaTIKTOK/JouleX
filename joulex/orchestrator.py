@@ -261,13 +261,13 @@ def _improve(
     (max 20 passes). Only accepts strictly cost-reducing moves, so the
     result is never worse than the input allocation."""
     alloc = {job_id: sorted(hours) for job_id, hours in alloc.items()}
-    by_id = {job["job_id"]: job for job in jobs}
+    job_order = sorted(jobs, key=lambda job: job["job_id"])
     for _ in range(20):
         improved = False
         used = _used_mw(alloc, jobs)
         # Single-hour moves: replace an assigned hour with a cheaper
         # feasible hour that has capacity room.
-        for job in sorted(jobs, key=lambda j: j["job_id"]):
+        for job in job_order:
             job_id = job["job_id"]
             for h in list(alloc[job_id]):
                 for cand in range(job["earliest_start"], job["deadline"]):
@@ -287,8 +287,8 @@ def _improve(
                     break
         # Pairwise swaps: two jobs exchange one hour each when the swap
         # reduces total cost (frees a cheap hour the other job can use).
-        for i, job_a in enumerate(sorted(jobs, key=lambda j: j["job_id"])):
-            for job_b in sorted(jobs, key=lambda j: j["job_id"])[i + 1:]:
+        for i, job_a in enumerate(job_order):
+            for job_b in job_order[i + 1:]:
                 a_id, b_id = job_a["job_id"], job_b["job_id"]
                 for h_a in list(alloc[a_id]):
                     for h_b in list(alloc[b_id]):
@@ -305,6 +305,12 @@ def _improve(
                             and job_b["earliest_start"] <= h_a < job_b["deadline"]
                         ):
                             continue
+                        # Unequal power swaps change the load on both hours.
+                        delta_a = job_b["power_mw"] - job_a["power_mw"]
+                        load_a = used[h_a] + delta_a
+                        load_b = used[h_b] - delta_a
+                        if max(load_a, load_b) > capacity_mw + 1e-9:
+                            continue
                         before = (
                             _price_at(prices, h_a) * job_a["power_mw"]
                             + _price_at(prices, h_b) * job_b["power_mw"]
@@ -320,6 +326,7 @@ def _improve(
                             alloc[b_id].remove(h_b)
                             alloc[b_id].append(h_a)
                             alloc[b_id].sort()
+                            used[h_a], used[h_b] = load_a, load_b
                             improved = True
         if not improved:
             break
