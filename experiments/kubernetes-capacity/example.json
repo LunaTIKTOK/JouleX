@@ -1,0 +1,64 @@
+{
+  "now": 1800000000000,
+  "offers": [
+    {
+      "cluster": "alberta-a",
+      "region": "ca",
+      "model": "illustrative-model@revision",
+      "image": "example.invalid/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "gpuResource": "nvidia.com/gpu",
+      "slots": 1,
+      "tokensPerSecond": 100,
+      "p95FirstTokenMs": 100,
+      "microsPerMillionTokens": 1000000,
+      "expiresAt": 1800000060000
+    },
+    {
+      "cluster": "alberta-b",
+      "region": "ca",
+      "model": "illustrative-model@revision",
+      "image": "example.invalid/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "gpuResource": "amd.com/gpu",
+      "slots": 1,
+      "tokensPerSecond": 100,
+      "p95FirstTokenMs": 100,
+      "microsPerMillionTokens": 500000,
+      "expiresAt": 1800000060000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "job-1",
+      "region": "ca",
+      "model": "illustrative-model@revision",
+      "image": "example.invalid/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "tokens": 1000,
+      "minTokensPerSecond": 50,
+      "maxP95FirstTokenMs": 500,
+      "budgetMicros": 2000,
+      "deadline": 1800000060000
+    },
+    {
+      "id": "job-2",
+      "region": "ca",
+      "model": "illustrative-model@revision",
+      "image": "example.invalid/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "tokens": 1000,
+      "minTokensPerSecond": 50,
+      "maxP95FirstTokenMs": 500,
+      "budgetMicros": 2000,
+      "deadline": 1800000060000
+    },
+    {
+      "id": "job-3",
+      "region": "ca",
+      "model": "illustrative-model@revision",
+      "image": "example.invalid/inference@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "tokens": 1000,
+      "minTokensPerSecond": 50,
+      "maxP95FirstTokenMs": 500,
+      "budgetMicros": 2000,
+      "deadline": 1800000060000
+    }
+  ]
+}
