@@ -38,14 +38,15 @@ Schedulers:
 - ``orchestrator`` — the candidate: it evaluates the greedy
   allocation AND a most-constrained-first (smallest slack) allocation,
   improves each by local search (single-hour moves and pairwise
-  hour swaps that reduce total cost), and keeps the cheapest. It
-  therefore can never cost more than greedy on energy — the honest
-  test is whether it beats greedy by >=5% NET of coordination cost,
-  not whether it beats greedy at all.
+  hour swaps that reduce total cost), and maximises job completion
+  before minimising energy cost. For equivalent completed work it
+  never costs more than greedy on energy. The test is whether it
+  beats greedy by >=5% NET of coordination cost.
 
 Verdict (V0 targets, DESIGN.md §0): GO iff net improvement vs the
-greedy baseline is >=5% AND orchestrator SLA is 100% AND every
-allocation decision is audited (100%). Improvement vs ``price_only``
+greedy baseline is >=5% AND both greedy and orchestrator SLA are
+100% AND every allocation decision is covered by a verified log.
+Cost differences for incomplete work are diagnostics only. Improvement vs ``price_only``
 is reported but is NOT part of the verdict: price-only is cheaper
 whenever it violates deadlines, so beating it on cost while meeting
 SLA is not the bar — meeting SLA at near price-only cost is. If the
@@ -106,17 +107,37 @@ DEFAULT_PERTURBATIONS: list[dict[str, Any]] = [
 
 # -- validation ---------------------------------------------------------
 
-def _validate(prices: PriceSeries, jobs: list[Job]) -> None:
+def _finite(value: float, name: str) -> float:
+    if type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max:
+        raise ValueError(f"{name} must be a finite number")
+    return float(value)
+
+
+def _validate(
+    prices: PriceSeries, jobs: list[Job], capacity_mw: float = DEFAULT_CAPACITY_MW
+) -> None:
     if not prices:
         raise ValueError("no price history: refusing to simulate")
-    if any(p < 0 for _, p in prices):
+    if _finite(capacity_mw, "capacity_mw") <= 0:
+        raise ValueError("capacity_mw must be > 0")
+    if any(_finite(p, "pool price") < 0 for _, p in prices):
         raise ValueError("negative pool price in history")
+    seen: set[str] = set()
     for job in jobs:
+        if not isinstance(job, dict):
+            raise ValueError("each job must be a dictionary")
         for key in ("job_id", "hours", "power_mw", "earliest_start", "deadline"):
             if key not in job:
                 raise ValueError(f"job {job.get('job_id', '?')} missing {key!r}")
-        if job["hours"] <= 0 or job["power_mw"] <= 0:
-            raise ValueError(f"job {job['job_id']}: hours and power_mw must be > 0")
+        job_id = job["job_id"]
+        if not isinstance(job_id, str) or not job_id.strip() or job_id in seen:
+            raise ValueError("job_id must be a nonempty unique string")
+        seen.add(job_id)
+        for key in ("hours", "earliest_start", "deadline"):
+            if type(job[key]) is not int:
+                raise ValueError(f"job {job_id}: {key} must be an integer")
+        if job["hours"] <= 0 or _finite(job["power_mw"], "power_mw") <= 0:
+            raise ValueError(f"job {job_id}: hours and power_mw must be > 0")
         if not (0 <= job["earliest_start"] < job["deadline"] <= len(prices)):
             raise ValueError(
                 f"job {job['job_id']}: window [{job['earliest_start']}, "
@@ -140,16 +161,17 @@ def allocation_cost(
     for job_id, hours in alloc.items():
         job = by_id[job_id]
         for h in hours:
-            total += _price_at(prices, h) * job["power_mw"]
-    return total
+            total += float(_price_at(prices, h)) * job["power_mw"]
+    return _finite(total, "allocation cost")
 
 
 def allocation_energy_mwh(jobs: list[Job], alloc: Allocation) -> float:
     by_id = {job["job_id"]: job for job in jobs}
-    return sum(
-        len(hours) * by_id[job_id]["power_mw"]
+    energy = sum(
+        len(hours) * float(by_id[job_id]["power_mw"])
         for job_id, hours in alloc.items()
     )
+    return _finite(energy, "allocation energy")
 
 
 def sla_pct(jobs: list[Job], alloc: Allocation) -> float:
@@ -174,14 +196,11 @@ def schedule_fixed(
     """Run at arrival: consecutive hours from earliest_start, ignoring
     price, deadlines, and capacity. Truncated at the end of the
     series (a job that runs past the series is incomplete)."""
-    _validate(prices, jobs)
+    _validate(prices, jobs, capacity_mw)
     alloc: Allocation = {}
     for job in jobs:
-        hours = [
-            h
-            for h in range(job["earliest_start"], job["earliest_start"] + job["hours"])
-            if h < len(prices)
-        ]
+        start = job["earliest_start"]
+        hours = list(range(start, min(start + job["hours"], len(prices))))
         alloc[job["job_id"]] = hours
     return alloc
 
@@ -191,7 +210,7 @@ def schedule_price_only(
 ) -> Allocation:
     """Cheapest hours in the whole series, ignoring deadlines, earliest
     start, SLA, and capacity. A cost lower bound that cheats on SLA."""
-    _validate(prices, jobs)
+    _validate(prices, jobs, capacity_mw)
     cheapest = sorted(range(len(prices)), key=lambda h: (_price_at(prices, h), h))
     alloc: Allocation = {}
     for job in jobs:
@@ -248,7 +267,7 @@ def schedule_greedy(
 ) -> Allocation:
     """Optimisation baseline: earliest-deadline-first; each job takes
     its cheapest feasible hours with remaining capacity."""
-    _validate(prices, jobs)
+    _validate(prices, jobs, capacity_mw)
     order = sorted(jobs, key=lambda j: (j["deadline"], j["job_id"]))
     return _assign_in_order(prices, jobs, order, capacity_mw)
 
@@ -338,9 +357,10 @@ def schedule_orchestrator(
 ) -> Allocation:
     """The orchestrator: greedy allocation AND a most-constrained-first
     (smallest slack = deadline - earliest - hours) allocation, each
-    improved by local search; keep the cheapest. Never worse than
-    greedy on energy by construction."""
-    _validate(prices, jobs)
+    improved by local search. Maximise SLA, then minimise energy
+    cost, breaking ties by job ID and assigned hours. Energy cost
+    never exceeds greedy's for equivalent completed work."""
+    _validate(prices, jobs, capacity_mw)
     greedy = schedule_greedy(prices, jobs, capacity_mw)
     slack_order = sorted(
         jobs,
@@ -351,10 +371,14 @@ def schedule_orchestrator(
         _improve(prices, jobs, greedy, capacity_mw),
         _improve(prices, jobs, slack_alloc, capacity_mw),
     ]
-    best = min(
-        candidates, key=lambda a: (allocation_cost(prices, jobs, a), str(sorted(a)))
+    return min(
+        candidates,
+        key=lambda a: (
+            -sla_pct(jobs, a),
+            allocation_cost(prices, jobs, a),
+            sorted(a.items()),
+        ),
     )
-    return best
 
 
 def _orchestrator_strategy(
@@ -430,7 +454,7 @@ def forecast_sensitivity(
     orchestrator is a heuristic (local search), so a perturbed plan
     can occasionally find a better local optimum; that shows up as a
     negative % and is reported, not hidden."""
-    _validate(prices, jobs)
+    _validate(prices, jobs, capacity_mw)
     base = allocation_cost(
         prices, jobs, schedule_orchestrator(prices, jobs, capacity_mw)
     )
@@ -442,7 +466,7 @@ def forecast_sensitivity(
         if base <= 0:
             pct = 0.0 if true_cost <= 0 else 100.0
         else:
-            pct = 100.0 * (true_cost - base) / base
+            pct = _finite(100.0 * ((true_cost - base) / base), "forecast cost change")
         entries.append(
             {
                 "perturbation": pert["name"],
@@ -466,7 +490,7 @@ def _series_hash(prices: PriceSeries) -> str:
 def _improvement_pct(baseline: float, net: float) -> float:
     if baseline <= 0:
         return 0.0
-    return 100.0 * (baseline - net) / baseline
+    return _finite(100.0 * ((baseline - net) / baseline), "improvement percentage")
 
 
 def run_simulation(
@@ -484,9 +508,16 @@ def run_simulation(
 
     ``hcs`` is a ``LocalHCS`` (or compatible) audit log; when given,
     every orchestrator allocation decision is appended with its
-    inputs. Without it the run is not auditable and cannot be GO.
+    inputs. GO requires complete coverage and a successful local
+    log verification. Numeric cost differences remain available for
+    diagnostics when comparison_eligible is false.
     """
-    _validate(prices, jobs)
+    _validate(prices, jobs, capacity_mw)
+    coordination_cost_per_decision = _finite(
+        coordination_cost_per_decision, "coordination_cost_per_decision"
+    )
+    if coordination_cost_per_decision < 0:
+        raise ValueError("coordination_cost_per_decision must be nonnegative")
     allocs = {
         "fixed": schedule_fixed(prices, jobs, capacity_mw),
         "price_only": schedule_price_only(prices, jobs, capacity_mw),
@@ -500,9 +531,12 @@ def run_simulation(
     slas = {name: sla_pct(jobs, alloc) for name, alloc in allocs.items()}
     orch_alloc = allocs["orchestrator"]
     decisions = sum(1 for hours in orch_alloc.values() if hours)
-    coord_total = decisions * coordination_cost_per_decision
+    comparison_eligible = (
+        slas["greedy"] == SLA_TARGET_PCT and slas["orchestrator"] == SLA_TARGET_PCT
+    )
+    coord_total = _finite(decisions * coordination_cost_per_decision, "coordination cost")
     energy = costs["orchestrator"]
-    net = energy + coord_total
+    net = _finite(energy + coord_total, "orchestrator net cost")
     costs["orchestrator_energy"] = energy
     costs["orchestrator_net"] = net
     improvement = {
@@ -511,10 +545,22 @@ def run_simulation(
         "vs_greedy": _improvement_pct(costs["greedy"], net),
     }
 
+    # Validate derived metrics before writing any audit messages.
+    period_days = len(prices) / 24.0
+    energy_mwh = allocation_energy_mwh(jobs, orch_alloc)
+    saving_vs_fixed = _finite(costs["fixed"] - net, "cost difference vs fixed")
+    saving_per_mwh = _finite(
+        saving_vs_fixed / energy_mwh if energy_mwh > 0 else 0.0, "saving per MWh"
+    )
+    saving_per_year = _finite(saving_vs_fixed * (365.0 / period_days), "annualised saving")
+    sensitivity_results = forecast_sensitivity(prices, jobs, capacity_mw) if sensitivity else []
+
     # -- audit: every allocation decision to the HCS log ---------------
     hcs_report: dict[str, Any] = {"messages": 0, "verify": {"ok": False, "messages": 0, "errors": ["no HCS log"]}}
     auditable_pct = 0.0
+    verified = False
     if hcs is not None:
+        initial_messages = len(hcs.messages())
         series_hash = _series_hash(prices)
         told_by = "aeso-oracle" if source_label == "REAL" else "synthetic-series"
         by_id = {job["job_id"]: job for job in jobs}
@@ -557,20 +603,20 @@ def run_simulation(
             provenance={"told_by": told_by, "known_facts": [series_hash]},
         )
         verify = hcs.verify_log()
-        hcs_report = {"messages": len(hcs.messages()), "verify": verify}
-        auditable_pct = 100.0 * logged / len(jobs) if jobs else 100.0
+        message_count = len(hcs.messages())
+        hcs_report = {"messages": message_count, "verify": verify}
+        verified = isinstance(verify, dict) and verify.get("ok") is True
+        if verified and message_count - initial_messages == logged + 1:
+            auditable_pct = 100.0 * logged / len(jobs) if jobs else 100.0
 
     # -- annualised calibration vs Phase 1 §2.3 -------------------------
-    period_days = len(prices) / 24.0
-    energy_mwh = allocation_energy_mwh(jobs, orch_alloc)
-    saving_vs_fixed = costs["fixed"] - net
-    saving_per_mwh = (saving_vs_fixed / energy_mwh) if energy_mwh > 0 else 0.0
     annualised = {
         "period_days": period_days,
         "energy_mwh": round(energy_mwh, 2),
         "saving_vs_fixed_usd": round(saving_vs_fixed, 2),
         "saving_per_mwh": round(saving_per_mwh, 2),
-        "saving_per_year_usd": round(saving_vs_fixed * (365.0 / period_days), 2),
+        "saving_per_year_usd": round(saving_per_year, 2),
+        "comparison_eligible": comparison_eligible and slas["fixed"] == SLA_TARGET_PCT,
         "phase1_band_note": (
             "Phase 1 §2.3: pure energy arbitrage on 1 MW is tens of "
             "thousands per year, not hundreds of thousands. This "
@@ -582,22 +628,22 @@ def run_simulation(
 
     # -- verdict ---------------------------------------------------------
     reasons: list[str] = []
-    go = True
-    if improvement["vs_greedy"] < IMPROVEMENT_TARGET_PCT:
-        go = False
+    if not comparison_eligible:
+        reasons.append(
+            f"incomplete work: greedy SLA {slas['greedy']:.1f}%, "
+            f"orchestrator SLA {slas['orchestrator']:.1f}%; "
+            "both must reach 100% for a savings comparison"
+        )
+    elif improvement["vs_greedy"] < IMPROVEMENT_TARGET_PCT:
         reasons.append(
             f"improvement vs greedy {improvement['vs_greedy']:.2f}% < "
             f"{IMPROVEMENT_TARGET_PCT}% target"
         )
-    if slas["orchestrator"] < SLA_TARGET_PCT:
-        go = False
-        reasons.append(
-            f"orchestrator SLA {slas['orchestrator']:.1f}% < "
-            f"{SLA_TARGET_PCT:.0f}% target"
-        )
+    if not verified:
+        reasons.append("no HCS log" if hcs is None else "HCS log verification failed")
     if auditable_pct < 100.0:
-        go = False
         reasons.append(f"auditable decisions {auditable_pct:.1f}% < 100% target")
+    go = not reasons
     verdict = "GO" if go else "NO-GO"
     verdict_reason = (
         "meets all V0 targets: improvement vs greedy "
@@ -618,6 +664,7 @@ def run_simulation(
             "total": round(coord_total, 6),
         },
         "improvement_pct": {k: round(v, 2) for k, v in improvement.items()},
+        "comparison_eligible": comparison_eligible,
         "sla_pct": slas,
         "auditable_pct": auditable_pct,
         "targets": {
@@ -630,9 +677,7 @@ def run_simulation(
         "verdict_reason": verdict_reason,
         "strategy": _orchestrator_strategy(prices, jobs, orch_alloc, capacity_mw),
         "annualised": annualised,
-        "sensitivity": (
-            forecast_sensitivity(prices, jobs, capacity_mw) if sensitivity else []
-        ),
+        "sensitivity": sensitivity_results,
         "hcs": hcs_report,
         "allocations": {
             name: {jid: sorted(h) for jid, h in alloc.items()}
@@ -714,19 +759,28 @@ def format_table(result: dict[str, Any]) -> str:
         f"${result['coordination_cost']['per_decision']:.2f})",
         f"{'orchestrator net':<14} ${c['orchestrator_net']:>11.2f}",
         "",
-        "improvement (net) vs fixed: "
-        f"{result['improvement_pct']['vs_fixed']:.2f}%",
-        "improvement (net) vs price-only: "
-        f"{result['improvement_pct']['vs_price_only']:.2f}% (price-only cheats on SLA — not the bar)",
-        "improvement (net) vs greedy: "
-        f"{result['improvement_pct']['vs_greedy']:.2f}% (target >= 5%)",
-        "",
-        f"annualised saving vs fixed (this job mix): "
-        f"${result['annualised']['saving_per_year_usd']:,.2f}/yr "
-        f"(${result['annualised']['saving_per_mwh']:.2f}/MWh over "
-        f"{result['annualised']['energy_mwh']:.1f} MWh) — Phase 1 §2.3 "
-        "band for 1 MW pure arbitrage is tens of thousands/yr",
     ]
+    for name, label, suffix in (
+        ("fixed", "fixed", ""),
+        ("price_only", "price-only", " (price-only cheats on SLA — not the bar)"),
+        ("greedy", "greedy", " (target >= 5%)"),
+    ):
+        if result["comparison_eligible"] and result["sla_pct"][name] == SLA_TARGET_PCT:
+            pct = result["improvement_pct"][f"vs_{name}"]
+            lines.append(f"improvement (net) vs {label}: {pct:.2f}%{suffix}")
+        else:
+            lines.append(f"net comparison vs {label}: N/A (incomplete work)")
+    lines.append("")
+    if result["annualised"]["comparison_eligible"]:
+        lines.append(
+            f"annualised saving vs fixed (this job mix): "
+            f"${result['annualised']['saving_per_year_usd']:,.2f}/yr "
+            f"(${result['annualised']['saving_per_mwh']:.2f}/MWh over "
+            f"{result['annualised']['energy_mwh']:.1f} MWh) — Phase 1 §2.3 "
+            "band for 1 MW pure arbitrage is tens of thousands/yr"
+        )
+    else:
+        lines.append("annualised comparison vs fixed: N/A (incomplete work)")
     if result["sensitivity"]:
         lines.append("")
         lines.append("forecast-error sensitivity (planned on perturbed prices, scored on true prices):")
